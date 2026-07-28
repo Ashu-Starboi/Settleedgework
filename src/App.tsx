@@ -20,6 +20,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { captureAttribution, createSubmissionId } from './attribution';
 
 interface FormData {
   name: string;
@@ -69,7 +70,7 @@ const PrivacyPolicy = () => {
         Back to Home
       </button>
       <h1 className="text-3xl font-bold text-slate-900 mb-2">Privacy Policy</h1>
-      <p className="text-sm text-slate-500 mb-8">Last updated: 25-02-2026</p>
+      <p className="text-sm text-slate-500 mb-8">Last updated: 28-07-2026</p>
       
       <div className="max-w-none space-y-6 text-slate-600">
         <p>Welcome to SettleEdge. This Privacy Policy explains how we collect, use, store, and share information when you visit our website or submit your details through our eligibility form.</p>
@@ -85,6 +86,10 @@ const PrivacyPolicy = () => {
         <section>
           <h2 className="text-xl font-bold text-slate-900 mb-3">3. Data Usage</h2>
           <p>We use your information strictly to evaluate eligibility for settlement guidance and provide you with relevant services.</p>
+        </section>
+        <section>
+          <h2 className="text-xl font-bold text-slate-900 mb-3">4. Advertising Measurement</h2>
+          <p>When you arrive through an advertisement, we may record advertising click identifiers and campaign information to measure whether the advertisement resulted in an enquiry. We do not send your debt details to Google Ads through this website measurement event.</p>
         </section>
       </div>
     </div>
@@ -134,6 +139,8 @@ export default function App() {
   
   const [errors, setErrors] = useState<Partial<FormData>>({});
   const phoneRef = useRef<HTMLDivElement>(null);
+  const submissionIdRef = useRef<string | null>(null);
+  const attributionRef = useRef(captureAttribution());
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -160,6 +167,7 @@ export default function App() {
       hardshipReason: ''
     });
     setErrors({});
+    submissionIdRef.current = null;
   };
 
   const validate = () => {
@@ -193,8 +201,6 @@ export default function App() {
     };
   };
 
-  const APPS_SCRIPT_URL = import.meta.env.VITE_GOOGLE_APPS_SCRIPT_URL;
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
@@ -205,54 +211,62 @@ export default function App() {
       setIsSubmitting(true);
       
       try {
-        if (!APPS_SCRIPT_URL) {
-          throw new Error('VITE_GOOGLE_APPS_SCRIPT_URL is not set in environment variables.');
-        }
-
-        if (!APPS_SCRIPT_URL.startsWith('http')) {
-          throw new Error('Invalid Apps Script URL. Please check your configuration.');
-        }
+        const submissionId = submissionIdRef.current || createSubmissionId();
+        submissionIdRef.current = submissionId;
+        const isControlledTest = formData.name.trim().toUpperCase().startsWith('CODEX ') &&
+          new URLSearchParams(window.location.search).get('test_mode') === 'codex';
 
         const payload = {
+          submissionId,
+          testFlag: isControlledTest,
           fullName: formData.name,
           phoneNumber: formData.whatsapp,
           city: formData.city,
           debtType: formData.debtType,
           outstandingAmount: formData.outstandingAmount,
           overdueStatus: formData.overdueStatus,
-          hardshipReason: formData.hardshipReason
+          hardshipReason: formData.hardshipReason,
+          ...attributionRef.current,
         };
 
-        const fetchPromise = fetch(APPS_SCRIPT_URL, {
-          method: 'POST',
-          mode: 'no-cors',
-          headers: { 
-            'Content-Type': 'text/plain;charset=utf-8',
-          },
-          body: JSON.stringify(payload),
-        });
+        const abortController = new AbortController();
+        const timeoutId = window.setTimeout(() => abortController.abort(), 15000);
+        let response: Response;
+        try {
+          response = await fetch('/api/lead', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: abortController.signal,
+          });
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
 
-        // Add a timeout to prevent infinite loading if the webhook hangs
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('The request timed out. Please try again.')), 15000)
-        );
+        const result = await response.json().catch(() => null) as { success?: boolean; message?: string } | null;
+        if (!response.ok || result?.success !== true) {
+          throw new Error(result?.message || 'We could not record your application. Please try again.');
+        }
 
-        await Promise.race([fetchPromise, timeoutPromise]);
-
-        // Google Ads conversion tracking - fires only after successful form submission
-        if (typeof window !== 'undefined' && typeof (window as any).gtag === 'function') {
+        // Controlled tests are deliberately excluded from Google Ads conversions.
+        if (!isControlledTest && typeof window !== 'undefined' && typeof (window as any).gtag === 'function') {
           (window as any).gtag('event', 'conversion', {
-            send_to: 'AW-18047895245/jSZUCPu40rIcEM2N9J1D'
+            send_to: 'AW-18047895245/jSZUCPu40rIcEM2N9J1D',
+            transaction_id: submissionId,
           });
         }
 
+        submissionIdRef.current = null;
         setSubmitted(true);
         window.location.hash = '';
         window.scrollTo({ top: 0, behavior: 'smooth' });
 
       } catch (error) {
         console.error('Submission error detailed:', error);
-        setSubmitError(error instanceof Error ? error.message : 'An unknown error occurred during submission.');
+        const message = error instanceof DOMException && error.name === 'AbortError'
+          ? 'The request timed out. Please try again.'
+          : error instanceof Error ? error.message : 'An unknown error occurred during submission.';
+        setSubmitError(message);
       } finally {
         setIsSubmitting(false);
       }
